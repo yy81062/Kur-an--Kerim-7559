@@ -1,0 +1,188 @@
+name: Kuran-i Kerim APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu al
+        uses: actions/checkout@v4
+
+      - name: Dosyalari kontrol et
+        run: |
+          REQ="index.html tecvit.json voice_clips.json fetch_data.py make_voice.py make_icons.py patch_manifest.py package.json capacitor.config.json HafizPlayerPlugin.java HafizPlayerService.java MainActivity.java"
+          ZIP=$(find . -maxdepth 4 -type f -iname "*.zip" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./_zip/*" -printf "%T@ %p\n" | sort -rn | head -n 1 | cut -d' ' -f2-)
+          rm -rf _zip
+          if [ -n "$ZIP" ]; then
+            echo "Zip bulundu, aciliyor: $ZIP"
+            mkdir _zip
+            unzip -oq "$ZIP" -d _zip || echo "::warning::Zip acilamadi: $ZIP"
+          else
+            echo "Zip yok; dosyalar depoda tek tek aranacak."
+          fi
+          MISSING=""
+          for f in $REQ; do
+            base="${f%.*}"
+            ext=".${f##*.}"
+            F=""
+            # 1) zipin icinde ara (zip her zaman en guncel kabul edilir)
+            if [ -d _zip ]; then
+              F=$(find _zip -type f -iname "$f" -not -path "*/__MACOSX/*" | sort | head -n 1)
+              if [ -z "$F" ]; then F=$(find _zip -type f -iname "${base}*${ext}" -not -path "*/__MACOSX/*" | sort | head -n 1); fi
+            fi
+            # 2) depoda ara
+            if [ -z "$F" ] && [ -f "./$f" ]; then F="./$f"; fi
+            if [ -z "$F" ]; then
+              F=$(find . -maxdepth 6 -type f \( -iname "$f" -o -iname "${base}*${ext}" \) -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./www/*" -not -path "./android/*" -not -path "./_zip/*" | sort | head -n 1)
+            fi
+            if [ -n "$F" ]; then
+              if [ "$F" != "./$f" ]; then echo "$f <- $F"; cp -f "$F" "./$f"; fi
+            else
+              MISSING="$MISSING $f"
+            fi
+          done
+          echo "--- Depodaki dosyalar ---"
+          find . -maxdepth 3 -type f -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./_zip/*" | sort | head -n 80
+          if [ -n "$MISSING" ]; then
+            for f in $MISSING; do echo "::error::Eksik dosya: $f"; done
+            echo "::error::Zipi veya dosyalari depoya yukleyin: Add file > Upload files"
+            exit 1
+          fi
+          echo "Tum dosyalar tamam."
+
+      - name: Node kur
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Python kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Java kur
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Pillow kur
+        run: python3 -m pip install --upgrade pip pillow
+
+      - name: Web dosyalarini hazirla ve Kuran verisini indir
+        run: |
+          mkdir -p www
+          cp -f index.html tecvit.json voice_clips.json www/
+          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr 'A-Z' 'a-z')
+          REPO="${GITHUB_REPOSITORY#*/}"
+          echo "{\"voiceBase\":\"https://${OWNER}.github.io/${REPO}/voice/\"}" > www/config.json
+          cat www/config.json
+          python3 fetch_data.py
+
+      - name: Kisa erkek ses dosyalarini uret (Microsoft Edge sesi, ucretsiz)
+        continue-on-error: true
+        timeout-minutes: 40
+        env:
+          VOICE_KINDS: x
+        run: |
+          python3 -m pip install edge-tts
+          python3 make_voice.py
+          du -sh www/voice || true
+
+      - name: Android projesini olustur
+        run: |
+          npm install --no-audit --no-fund
+          npm install @capacitor/local-notifications@^6.0.0 --no-audit --no-fund || echo "hatirlatici eklentisi kurulamadi, onsuz devam"
+          rm -rf android
+          npx cap add android
+
+      - name: Uygulama adi duzeltmesi
+        run: |
+          S=android/app/src/main/res/values/strings.xml
+          sed -i "s/Kur'an/Kur’an/g" $S
+          cat $S
+
+      - name: Simgeler ve acilis ekrani
+        run: python3 make_icons.py || echo "simge olusturulamadi, varsayilan simge kullanilacak"
+
+      - name: Yerel oynatici ve manifest
+        run: |
+          MA=$(find android/app/src/main/java -name MainActivity.java | head -n 1)
+          D=$(dirname "$MA")
+          echo "Java klasoru: $D"
+          mkdir -p backup
+          cp "$MA" backup/MainActivity.java
+          echo "$D" > backup/dir.txt
+          cp -f HafizPlayerPlugin.java HafizPlayerService.java MainActivity.java "$D"/
+          python3 patch_manifest.py
+          cat android/app/src/main/AndroidManifest.xml
+
+      - name: Capacitor senkronla
+        run: npx cap sync android
+
+      - name: APK derle
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon || {
+            echo "Yerel oynaticiyla derleme basarisiz, yedek surum derleniyor"
+            cd ..
+            D=$(cat backup/dir.txt)
+            cp backup/MainActivity.java "$D/MainActivity.java"
+            rm -f "$D"/HafizPlayer*.java
+            cd android
+            ./gradlew assembleDebug --no-daemon
+          }
+
+      - name: APK dosyasini hazirla
+        run: |
+          APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          echo "Bulunan APK: $APK"
+          cp -f "$APK" Kuran-i-Kerim.apk
+
+      - name: Artifacts olarak yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kuran-i-Kerim-APK
+          path: Kuran-i-Kerim.apk
+          retention-days: 30
+
+      - name: Release olustur (kolay indirme)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: Kuran-i Kerim ${{ github.run_number }}
+          files: Kuran-i-Kerim.apk
+
+      - name: Meal ve tefsir ses paketini (Ahmet) otomatik baslat
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr 'A-Z' 'a-z')
+          REPO="${GITHUB_REPOSITORY#*/}"
+          DONE=0
+          if curl -fsSL --max-time 30 "https://${OWNER}.github.io/${REPO}/voice/index.json?t=$(date +%s)" -o /tmp/idx.json; then
+            DONE=$(python3 -c "import json;print(1 if json.load(open('/tmp/idx.json')).get('complete') else 0)" 2>/dev/null || echo 0)
+          fi
+          RUNNING=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ses.yml --json status -q '[.[]|select(.status!="completed")]|length' 2>/dev/null || echo 0)
+          echo "tamam=$DONE calisan=$RUNNING"
+          if [ "$DONE" = "1" ]; then
+            echo "Ses paketi zaten tamam."
+          elif [ "${RUNNING:-0}" != "0" ]; then
+            echo "Ses paketi uretimi zaten calisiyor."
+          else
+            gh workflow run ses.yml -R "$GITHUB_REPOSITORY" && echo "Ses paketi uretimi baslatildi (Actions > Ses Paketi)." || echo "ses.yml bulunamadi: .github/workflows/ses.yml dosyasini olusturun."
+          fi
